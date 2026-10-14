@@ -6,13 +6,13 @@ JSON output is parsed into segments.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import pathlib
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import urllib.request
 import wave
@@ -22,12 +22,13 @@ from typing import BinaryIO, Callable, Iterator, Optional
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent
 MODELS_DIR = PROJECT_ROOT / "models"
 SAMPLE_RATE = 16000
+MODEL_SIZES = ["tiny", "base", "small", "medium", "large-v3"]
 
 _GGML_MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin"
 VAD_MODEL_NAME = "ggml-silero-v6.2.0.bin"
 _VAD_MODEL_URL = f"https://huggingface.co/ggml-org/whisper-vad/resolve/main/{VAD_MODEL_NAME}"
 
-_SEG_LINE = re.compile(r"^\[(\d+):(\d+):(\d+)\.(\d+) --> ")
+_SEG_LINE = re.compile(r"--> (\d+):(\d+):(\d+)\.(\d+)\]")
 
 _vulkan_ok: Optional[bool] = None
 
@@ -49,14 +50,25 @@ def _whisper_cli() -> str:
     found = shutil.which("whisper-cli")
     if found:
         return found
-    sys.exit("error: whisper-cli not found — run `make whisper` first")
+    raise RuntimeError("whisper-cli not found. Run `make whisper` first.")
 
 
 def _download(url: str, dest: pathlib.Path) -> None:
-    part = dest.with_suffix(dest.suffix + ".part")
+    """Fetch url into dest through a private temp file, then rename it into place."""
     print(f"Downloading {dest.name} ...")
-    urllib.request.urlretrieve(url, part)
-    part.rename(dest)
+    fd, name = tempfile.mkstemp(dir=dest.parent, prefix=dest.name + ".", suffix=".part")
+    part = pathlib.Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out, urllib.request.urlopen(url, timeout=60) as resp:
+            shutil.copyfileobj(resp, out)
+            expected = resp.headers.get("Content-Length")
+            written = out.tell()
+        if expected is not None and written != int(expected):
+            raise RuntimeError(f"download of {dest.name} truncated: {written} of {expected} bytes")
+        os.replace(part, dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
 
 
 def _ensure_model(name: str) -> pathlib.Path:
@@ -90,7 +102,7 @@ def _resolve_device(device: str) -> Optional[int]:
         return None
     if device == "vulkan":
         if not _vulkan_available():
-            sys.exit("error: --device vulkan requested but no Vulkan device found")
+            raise RuntimeError("--device vulkan requested but no Vulkan device found")
         return 0
     if device == "auto":
         return 0 if _vulkan_available() else None
@@ -100,19 +112,28 @@ def _resolve_device(device: str) -> Optional[int]:
 def _decode_to_wav(video_path: "str | BinaryIO", wav_path: pathlib.Path) -> float:
     """Decode video audio to 16 kHz mono s16le WAV. Returns duration in seconds."""
     import av
-    duration = 0.0
+    samples = 0
     with av.open(video_path) as container:
-        stream = container.streams.audio[0]
+        audio = container.streams.audio
+        if not audio:
+            raise ValueError("input has no audio stream")
+        stream = audio[0]
         resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
         with wave.open(str(wav_path), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(SAMPLE_RATE)
-            for frame in container.decode(stream):
+            for frame in itertools.chain(container.decode(stream), [None]):
                 for resampled in resampler.resample(frame):
                     wf.writeframes(resampled.to_ndarray().tobytes())
-                    duration += resampled.samples / SAMPLE_RATE
-    return duration
+                    samples += resampled.samples
+    return samples / SAMPLE_RATE
+
+
+def _whisper_error(returncode: int, output: list[str]) -> str:
+    errors = [line for line in output if line.lower().startswith("error")]
+    detail = "\n".join(errors or output[-10:]) or "no output"
+    return f"whisper-cli failed (exit {returncode}): {detail}"
 
 
 def transcribe(video_path: "str | BinaryIO", model_size: str = "base",
@@ -124,6 +145,8 @@ def transcribe(video_path: "str | BinaryIO", model_size: str = "base",
     """Transcribe a video file or stream, yielding (start, end, text) segments.
 
     device: 'auto' (Vulkan GPU if available, else CPU), 'cpu', or 'vulkan'.
+    Raises ValueError if the input has no audio, RuntimeError if whisper-cli
+    fails or writes no transcript.
 
     progress_callback, if given, receives a fraction 0.0-1.0 of audio
     covered by the last completed segment.
@@ -149,16 +172,24 @@ def transcribe(video_path: "str | BinaryIO", model_size: str = "base",
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1)
-        for line in proc.stdout:  # per-segment prints give progress
-            m = _SEG_LINE.match(line)
-            if m and progress_callback and duration > 0:
-                h, mm, s, frac = (int(x) for x in m.groups())
-                pos = h * 3600 + mm * 60 + s + frac / 1000
-                progress_callback(min(1.0, pos / duration))
-        proc.wait()
-        if proc.returncode != 0:
-            raise RuntimeError(f"whisper-cli failed (exit {proc.returncode})")
-        result = json.loads((pathlib.Path(td) / "out.json").read_text(encoding="utf-8"))
+        output: list[str] = []
+        try:
+            for line in proc.stdout:  # per-segment prints give progress
+                output.append(line.rstrip())
+                m = _SEG_LINE.search(line)
+                if m and progress_callback and duration > 0:
+                    h, mm, s, frac = (int(x) for x in m.groups())
+                    pos = h * 3600 + mm * 60 + s + frac / 1000
+                    progress_callback(min(1.0, pos / duration))
+            proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        out_json = pathlib.Path(td) / "out.json"
+        if proc.returncode != 0 or not out_json.exists():
+            raise RuntimeError(_whisper_error(proc.returncode, output))
+        result = json.loads(out_json.read_text(encoding="utf-8"))
     for seg in result.get("transcription", []):
         text = seg["text"].strip()
         if text:

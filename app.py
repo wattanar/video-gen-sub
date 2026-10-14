@@ -8,16 +8,14 @@ import argparse
 import pathlib
 import sys
 
-from transcriber import video_to_srt
-
-MODELS = ["tiny", "base", "small", "medium", "large-v3"]
+from transcriber import MODEL_SIZES, video_to_srt
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Generate .srt from a video.")
     p.add_argument("video", help="Input video file (mp4, mkv, mov, webm, ...)")
     p.add_argument("-o", "--output", help="Output .srt path (default: <video>.srt)")
-    p.add_argument("-m", "--model", default="base", choices=MODELS,
+    p.add_argument("-m", "--model", default="base", choices=MODEL_SIZES,
                    help="Whisper model size (default: base)")
     p.add_argument("-l", "--language", default=None,
                    help="Language code e.g. 'th', 'en' (default: auto-detect)")
@@ -34,11 +32,15 @@ def main() -> None:
     print(f"Transcribing {args.video} (model={args.model}, "
           f"device={args.device}, lang={args.language or 'auto'}, "
           f"translate={'no' if args.no_translate else 'yes'}) ...")
-    video_to_srt(args.video, out, model_size=args.model,
-                 language=args.language, device=args.device,
-                 translate_to_english=not args.no_translate,
-                 progress_callback=lambda p: print(
-                     f"\r  {p * 100:3.0f}%", end="", flush=True))
+    try:
+        video_to_srt(args.video, out, model_size=args.model,
+                     language=args.language, device=args.device,
+                     translate_to_english=not args.no_translate,
+                     progress_callback=lambda p: print(
+                         f"\r  {p * 100:3.0f}%", end="", flush=True))
+    except (OSError, RuntimeError, ValueError) as e:
+        print()
+        sys.exit(f"error: {e}")
     print()
     print(f"Wrote {out}")
 

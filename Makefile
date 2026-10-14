@@ -7,19 +7,24 @@ ARGS     ?=
 
 .PHONY: venv install whisper run serve check clean
 
-venv:
+$(PY):
 	python3 -m venv $(VENV)
 	$(PIP) install -U pip
 
-install: venv
+venv: $(PY)
+
+$(VENV)/.installed: requirements.txt | $(PY)
 	$(PIP) install -r requirements.txt
+	touch $@
+
+install: $(VENV)/.installed
 
 # Build whisper.cpp with the AMD Vulkan backend (one-time, ~few minutes)
 whisper:
 	@if [ ! -x .whisper-cpp/build/bin/whisper-cli ]; then \
 		git clone --depth 1 https://github.com/ggml-org/whisper.cpp .whisper-cpp && \
 		cmake -B .whisper-cpp/build -S .whisper-cpp -DGGML_VULKAN=ON && \
-		cmake --build .whisper-cpp/build -j$(nproc); fi
+		cmake --build .whisper-cpp/build -j$$(nproc); fi
 
 run: install whisper
 	$(PY) app.py $(VIDEO) -m $(MODEL) --device vulkan $(ARGS)
@@ -32,4 +37,4 @@ check: install
 	$(PY) check.py
 
 clean:
-	rm -rf $(VENV) __pycache__ .hf-cache .whisper-cpp models
+	rm -rf $(VENV) __pycache__ .whisper-cpp models

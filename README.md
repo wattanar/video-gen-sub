@@ -69,6 +69,6 @@ UTF-8 text.
 - `transcriber.py` — PyAV decode + whisper-cli subprocess + SRT writer
 - `app.py` — CLI entry point
 - `ui.py` — Streamlit web UI
-- `check.py` — SRT writer sanity checks (`make check`)
+- `check.py` — unit checks for the SRT writer, the transcriber (fake whisper-cli), decoding, and model downloads (`make check`, no model needed)
 - `models/` — downloaded ggml models (gitignored)
 - `.whisper-cpp/` — whisper.cpp build (gitignored)
