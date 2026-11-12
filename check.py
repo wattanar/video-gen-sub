@@ -4,6 +4,7 @@ The transcriber checks use a fake whisper-cli and fake model files, so they
 need no model download and no GPU.
 """
 import http.server
+import locale
 import os
 import pathlib
 import signal
@@ -16,6 +17,7 @@ import av
 import numpy as np
 
 import transcriber
+import upload_state
 from transcriber import Segment, format_timestamp, segments_to_srt, transcribe
 
 SAMPLE_RATE = 16000
@@ -57,6 +59,21 @@ elif mode == "unknown_lang":
 elif mode == "fail":
     print("error: failed to load model", flush=True)
     sys.exit(3)
+elif mode == "utf8":
+    print("[00:00:01.000 --> 00:00:02.000]   สวัสดี โลก", flush=True)
+    json.dump({"transcription": [
+        {"offsets": {"from": 1000, "to": 2000}, "text": " สวัสดี โลก "},
+    ]}, open(out + ".json", "w"))
+elif mode == "newline":
+    json.dump({"transcription": [
+        {"offsets": {"from": 1000, "to": 2000}, "text": " hello\nworld  \n "},
+    ]}, open(out + ".json", "w"))
+elif mode == "badfields":
+    print("done", flush=True)
+    json.dump({"transcription": [{"text": "x"}]}, open(out + ".json", "w"))
+elif mode == "badjson":
+    print("done", flush=True)
+    open(out + ".json", "w").write('{"transcription": [')
 elif mode == "hang":
     open(os.environ["FAKE_PID_FILE"], "w").write(str(os.getpid()))
     print("[00:00:01.000 --> 00:00:02.000]   hi", flush=True)
@@ -168,6 +185,26 @@ with tempfile.TemporaryDirectory() as td:
         os.kill(pid, signal.SIGKILL)
     assert not alive, "whisper-cli kept running after the caller stopped"
 
+    # whisper.cpp can emit newlines inside a segment's text; the SRT cue
+    # must stay a single line.
+    setup_fake(tmp, "newline")
+    segs = list(transcribe(str(four_s), "base", device="cpu"))
+    assert segs == [Segment(1.0, 2.0, "hello world")], segs
+    assert segments_to_srt(segs) == (
+        "1\n"
+        "00:00:01,000 --> 00:00:02,000\n"
+        "hello world\n"
+    )
+
+    # whisper-cli exiting 0 with unusable JSON is a transcribe error
+    # (RuntimeError), not a schema leak (KeyError/JSONDecodeError).
+    setup_fake(tmp, "badfields")
+    expect_raises(RuntimeError, "missing fields",
+                  lambda: list(transcribe(str(four_s), "base", device="cpu")))
+    setup_fake(tmp, "badjson")
+    expect_raises(RuntimeError, "malformed JSON",
+                  lambda: list(transcribe(str(four_s), "base", device="cpu")))
+
     tone = (8000 * np.sin(np.arange(44433) / 10)).astype("<i2")
     src = write_wav(tmp / "tone_44k.wav", 44100, tone)
     decoded = tmp / "tone_16k.wav"
@@ -209,5 +246,30 @@ with tempfile.TemporaryDirectory() as td:
     assert not errors, errors
     assert (dl / "ggml-race.bin").read_bytes() == b"x" * 1000
     server.shutdown()
+
+    # Stored results are only shown for the exact upload (name + content):
+    # a same-name re-upload of different content must not re-display the
+    # previous file's SRT without re-transcribing.
+    a_v1, a_v2, b_v1 = b"v1-clip-bytes", b"v2-clip-bytes", b"b-clip-bytes"
+    res = upload_state.make_result("clip.mp4", a_v1, "SRT-v1")
+    assert upload_state.result_for_upload(res, "clip.mp4", a_v1) is res
+    assert upload_state.result_for_upload(res, "clip.mp4", a_v2) is None
+    assert upload_state.result_for_upload(res, "clip2.mp4", a_v1) is None
+    assert upload_state.result_for_upload(None, "clip.mp4", a_v1) is None
+    assert upload_state.result_for_upload(
+        upload_state.make_result("clip.mp4", b_v1, "SRT-b"), "clip.mp4", b_v1) is not None
+
+    # Last test: the parent's locale must not affect decoding of whisper's
+    # UTF-8 output (LC_ALL=C deployments used to raise UnicodeDecodeError
+    # and kill a valid transcription mid-run). Note: setting LC_CTYPE in
+    # process also switches this process' default text encoding to ASCII,
+    # so this must stay the final check.
+    setup_fake(tmp, "utf8")
+    old_ctype = locale.setlocale(locale.LC_CTYPE, "C")
+    try:
+        segs = list(transcribe(str(four_s), "base", device="cpu"))
+        assert segs == [Segment(1.0, 2.0, "สวัสดี โลก")], segs
+    finally:
+        locale.setlocale(locale.LC_CTYPE, old_ctype)
 
 print("check ok")

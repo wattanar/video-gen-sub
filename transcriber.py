@@ -91,8 +91,14 @@ def _vulkan_available() -> bool:
     global _vulkan_ok
     if _vulkan_ok is None:
         info = shutil.which("vulkaninfo")
-        _vulkan_ok = bool(info) and subprocess.run(
-            [info, "--summary"], capture_output=True).returncode == 0
+        _vulkan_ok = False
+        if info:
+            try:
+                _vulkan_ok = subprocess.run(
+                    [info, "--summary"], capture_output=True,
+                    timeout=30).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # treat a wedged/missing driver as no Vulkan
     return _vulkan_ok
 
 
@@ -171,7 +177,7 @@ def transcribe(video_path: "str | BinaryIO", model_size: str = "base",
             cmd.append("--translate")
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1)
+            text=True, encoding="utf-8", errors="replace", bufsize=1)
         output: list[str] = []
         try:
             for line in proc.stdout:  # per-segment prints give progress
@@ -189,12 +195,27 @@ def transcribe(video_path: "str | BinaryIO", model_size: str = "base",
         out_json = pathlib.Path(td) / "out.json"
         if proc.returncode != 0 or not out_json.exists():
             raise RuntimeError(_whisper_error(proc.returncode, output))
-        result = json.loads(out_json.read_text(encoding="utf-8"))
-    for seg in result.get("transcription", []):
-        text = seg["text"].strip()
+        try:
+            result = json.loads(out_json.read_text(encoding="utf-8"))
+            transcription = result.get("transcription")
+        except (ValueError, AttributeError) as e:
+            raise RuntimeError(
+                f"whisper-cli wrote malformed JSON output: {e}") from e
+        if not isinstance(transcription, list):
+            raise RuntimeError("whisper-cli JSON output has no 'transcription' list")
+    for seg in transcription:
+        try:
+            frm, to = seg["offsets"]["from"], seg["offsets"]["to"]
+            raw_text = seg["text"]
+        except (KeyError, TypeError, AttributeError) as e:
+            raise RuntimeError(
+                f"whisper-cli JSON segment missing fields: {e!r}") from e
+        # Segment text may contain newlines (the model emits them); collapse
+        # them so each cue stays a single SRT text line.
+        text = " ".join(part.strip() for part in str(raw_text).splitlines()
+                        if part.strip())
         if text:
-            yield Segment(seg["offsets"]["from"] / 1000,
-                          seg["offsets"]["to"] / 1000, text)
+            yield Segment(frm / 1000, to / 1000, text)
 
 
 def format_timestamp(seconds: float) -> str:

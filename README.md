@@ -69,6 +69,8 @@ UTF-8 text.
 - `transcriber.py` — PyAV decode + whisper-cli subprocess + SRT writer
 - `app.py` — CLI entry point
 - `ui.py` — Streamlit web UI
-- `check.py` — unit checks for the SRT writer, the transcriber (fake whisper-cli), decoding, and model downloads (`make check`, no model needed)
+- `check.py` — unit checks for the SRT writer, the transcriber (fake whisper-cli), decoding, model downloads, and the UI result-cache keying (`make check`, no model needed)
+- `upload_state.py` — pure helper that decides when a stored SRT result belongs to the current upload (name + content digest)
+- `STATE.md` — the app's state machines: states, invariants, transition tables, and the fixed bugs with regression tests
 - `models/` — downloaded ggml models (gitignored)
 - `.whisper-cpp/` — whisper.cpp build (gitignored)

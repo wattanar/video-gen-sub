@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .whisper-cpp/
 models/
+
+# local model caches
+.hf-cache/

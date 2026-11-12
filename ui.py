@@ -8,6 +8,7 @@ import pathlib
 import streamlit as st
 
 from transcriber import MODEL_SIZES, segments_to_srt, transcribe
+import upload_state
 
 st.title("Video to SRT")
 
@@ -39,18 +40,17 @@ if uploaded is not None and st.button("Generate subtitles", type="primary"):
         st.session_state.pop("result", None)
         st.error(str(e))
     else:
-        st.session_state["result"] = {
-            "file_id": uploaded.file_id,
-            "stem": pathlib.Path(uploaded.name).stem,
-            "srt": segments_to_srt(segments),
-        }
+        st.session_state["result"] = upload_state.make_result(
+            uploaded.name, uploaded.getvalue(), segments_to_srt(segments))
 
-result = st.session_state.get("result")
-if uploaded is not None and result and result["file_id"] == uploaded.file_id:
+result = (upload_state.result_for_upload(st.session_state.get("result"),
+                                         uploaded.name, uploaded.getvalue())
+          if uploaded is not None else None)
+if result:
     if result["srt"]:
         st.code(result["srt"], language=None)
         st.download_button("Download .srt", result["srt"].encode("utf-8"),
-                           file_name=f"{result['stem']}.srt",
+                           file_name=f"{pathlib.Path(result['name']).stem}.srt",
                            mime="application/x-subrip")
     else:
         st.info("No speech found in this video.")
