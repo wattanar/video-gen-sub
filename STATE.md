@@ -43,13 +43,16 @@ part files, complete output).
 
 ## 2. Transcribe job (`transcriber.transcribe`)
 
-One generator run = one whisper-cli child process plus one temp dir.
+One generator run = up to three whisper-cli child processes (the main
+decode, and — for weak models (tiny/base/small) — a medium-model
+gate: a no-translate detect decode of the candidate windows plus,
+for translating runs, a text decode) plus one temp dir.
 
 | State | Meaning |
 |---|---|
 | `RESOLVE` | Locate `whisper-cli`, ensure model + VAD model, resolve device |
 | `DECODE` | PyAV decodes audio to 16 kHz mono WAV in temp dir |
-| `RUN` | whisper-cli alive; stdout streamed line-by-line, progress emitted per completed segment |
+| `RUN` | whisper-cli alive; stdout streamed line-by-line; the main pass emits progress over 0.0-0.7, the gate detect pass over 0.7-0.85, the gate text pass over 0.85-1.0 |
 | `EXITED` | Child terminated normally (code 0 or error) |
 | `KILLED` | Child killed because the consumer stopped early (callback exception, `break`, Ctrl-C) |
 | `YIELDING` | Segments yielded from parsed JSON (child is already done here) |
@@ -81,14 +84,40 @@ Invariants:
 - Segment text is normalized to a single line, so SRT cues stay intact.
 - Progress fractions are clamped to `[0, 1]`; no progress is emitted when
   the decoded duration is 0 (no division by zero).
+- **Every yielded cue is backed by actual speech.** For weak models the
+  main pass yields only candidates. The gate re-decodes each candidate
+  window (0.5 s padding, gaps ≤ 1.0 s merged) with the medium model in
+  two steps, because a *translating* decode hallucinates fluent
+  target-language sentences over music and even a no-translate decode
+  hallucinates over VAD-chunked audio: a no-translate, **no-VAD**
+  detect pass, where no-voice audio comes out as markers such as
+  `'(music)'` or `'[silence]'`, then (translating runs only) a **text**
+  pass, whose
+  segments survive only where they overlap a detected speech segment.
+  The cues — text and timestamps — come from the text pass for
+  translating runs and from the detect pass otherwise, remapped from
+  gate time back to video time. Marker-only segments (`'(...)'`,
+  `'[...]'`, bare ♪/♫) are dropped — also on the single strong-model
+  pass — so whisper's hallucinations over music/ambience/foreign speech
+  never become cues.
 
-Covered by: `ok` (segments + progress `0.5, 1.0`), `unknown_lang` /
+Covered by: `ok` (gate-mapped segments + main/detect/text progress),
+`unknown_lang` /
 `fail` (nonzero exit → `RuntimeError` with whisper's `error:` line),
 `hang` (consumer callback raises after the first segment → child must be
 dead afterwards), `newline` (JSON text with newlines → one-line SRT text),
 `utf8` under `LC_CTYPE=C` (UTF-8 must survive a C locale parent),
 `badfields` / `badjson` (exit 0 with unusable JSON → `RuntimeError`, not
-`KeyError`/`JSONDecodeError`).
+`KeyError`/`JSONDecodeError`), `gate` (main pass emits a cue over a
+non-speech stretch; the text pass also emits a hallucinated segment there
+→ both dropped by the detect pass; the real cue's text and timestamps
+come from the text pass, remapped to video time; a `language="en"` run
+uses the single no-translate detect pass for text as well),
+`gate_notranslate` (non-translating run → one detect pass, source text
+in the cues), `gate_marker` (detect pass decodes only markers → no cues
+even though the text pass would hallucinate one), `medium_pass` (strong
+model → single pass, markers still dropped), plus `_is_speech_text`
+unit asserts.
 
 ## 3. SRT writer (`format_timestamp`, `segments_to_srt`)
 
@@ -102,22 +131,45 @@ dead afterwards), `newline` (JSON text with newlines → one-line SRT text),
 Covered by: the exact-output test for two segments, the empty test, and
 the single-cue output asserted in the `newline` test.
 
-## 4. Device resolution (`_vulkan_available`, `_resolve_device`)
+## 4. Device resolution (`_probe_binary_gpu`, `_probe_vulkaninfo`,
+`_gpu_available`, `_resolve_device`)
 
 | State | Meaning |
 |---|---|
-| `UNKNOWN` | Not probed yet (`_vulkan_ok is None`) |
-| `VULKAN_OK` | `vulkaninfo --summary` succeeded (cached) |
-| `NO_VULKAN` | No `vulkaninfo`, nonzero exit, **timeout, or error** (cached) |
+| `UNPROBED` | Not probed yet (`_resolved_device is _UNPROBED`) |
+| `GPU` | A usable GPU device found (cached: device index 0) |
+| `NO_GPU` | No usable GPU (cached: `None` → `--no-gpu`) |
 
 ```
-UNKNOWN ──probe (30 s timeout)──▶ VULKAN_OK ─▶ gpu_device 0
-UNKNOWN ──probe failed/absent──▶ NO_VULKAN ─▶ --no-gpu (CPU)
+UNPROBED ──binary probe (30 s timeout)──▶ GPU ─▶ --device 0
+   │        (built whisper-cli prints `ggml_vulkan: Found N
+   │         Vulkan devices`, N ≥ 1, during backend init — which
+   │         happens before model loading, so a missing model path is a
+   │         cheap probe; the exit code carries no information)
+   │
+   └── inconclusive (missing binary / timeout / no device line)
+            ──vulkaninfo --summary (30 s)──▶ GPU / NO_GPU
+
+NO_GPU ─▶ --no-gpu (CPU) + visible log line (auto)
+         ─▶ RuntimeError (explicit `--device vulkan`)
 ```
 
-`device="vulkan"` from `NO_VULKAN` → `RuntimeError`; `device="auto"`
-falls back to CPU. The probe has a 30 s timeout and treats a wedged
-`vulkaninfo` as "no Vulkan", so startup cannot hang.
+- **The built binary is the primary probe.** Detection used to depend on
+  the `vulkaninfo` binary (vulkan-tools package), which is frequently
+  absent even when the GPU driver is installed; relying on it made
+  `auto` silently run on CPU with an unused GPU.
+- `vulkaninfo` is a tie-breaker only, used when the binary probe is
+  inconclusive; `nvidia-smi`/`/dev/dri` never decide, they only enrich
+  the no-GPU log line.
+- The resolved device is cached per process; `cpu` never probes.
+- The probe has a 30 s timeout (injectable in tests) and treats a wedged
+  probe as "no GPU", so startup cannot hang (finding #5).
+
+Covered by: the device matrix in `check.py` (fake CLI reporting a GPU →
+`--device 0` on every pass, exactly one probe; inconclusive fake + fake
+`vulkaninfo` → GPU; inconclusive fake + no `vulkaninfo` → CPU + log line;
+wedged fake past an injected 0.5 s timeout → no GPU, no hang; explicit
+`vulkan` without GPU → `RuntimeError`; `cpu` → no probe).
 
 ## 5. UI session (`ui.py` + `upload_state.py`)
 
@@ -173,7 +225,8 @@ name same content → not shown; no result → not shown).
 | 2 | SRT writer / transcribe | Segment text containing `\n` produced shifted/broken SRT cues | whisper.cpp `src/whisper.cpp` accumulates segment text from raw tokens with no newline stripping; its JSON writer (`examples/cli/cli.cpp`, `value_s("text", …)`) escapes only `"`/`\`; probe produced SRT cue `"hello\nworld"` | `transcriber.transcribe` collapses internal newlines to spaces when building `Segment` | `newline` fake-CLI mode; asserts one-line cue |
 | 3 | Transcribe job | whisper-cli exit 0 + unusable JSON escaped as `KeyError`/`JSONDecodeError` — outside the `RuntimeError`/`OSError`/`ValueError` contract both callers catch (a bare `KeyError` crashed the UI and printed a traceback in the CLI) | Probe: `{"transcription": [{"text": "x"}]}` → `KeyError: 'offsets'`; truncated JSON → `JSONDecodeError` | `transcribe` validates the JSON shape and wraps schema errors in `RuntimeError` | `badfields`, `badjson` fake-CLI modes |
 | 4 | Transcribe job (stdout) | Parent locale ≠ UTF-8 → `UnicodeDecodeError` mid-run, killing a valid transcription (child killed by `finally`) | Reproduced in-process: after `setlocale(LC_CTYPE, "C")`, `Popen(text=True)` decodes the pipe as `ANSI_X3.4-1968`; on stock CPython 3.9–3.12 any `LC_ALL=C` deployment does this at startup | `Popen(..., encoding="utf-8", errors="replace")` | `utf8` fake-CLI mode under in-process `LC_CTYPE=C` (kept last: it flips the process' default text encoding) |
-| 5 | Device resolution | `vulkaninfo --summary` with no timeout could hang startup | `subprocess.run` without timeout on a user-supplied-by-the-driver external binary | 30 s timeout; `TimeoutExpired`/`OSError` → treated as no Vulkan | (driver-dependent hang; fix verified by code path) |
+| 5 | Device resolution | `vulkaninfo --summary` with no timeout could hang startup | `subprocess.run` without timeout on a user-supplied-by-the-driver external binary | 30 s timeout (injectable); `TimeoutExpired`/`OSError` → treated as no GPU | `check.py` device matrix (wedged fake past injected 0.5 s timeout) |
+| 6 | Transcribe job | Cues shown where no one speaks: the VAD passes ambient audio as speech and whisper hallucinates a phrase it then repeats — a single cue stretched over minutes of silence; the weak model also mis-decodes foreign speech as junk in its own language | Reproduced on the user's 2.5-h video: 111 of 132 cues were the same hallucinated phrase over BGM (all VAD-flagged "speech" windows are music — confirmed by a medium-model re-decode writing `(♪ BGM)`/`(music)`/`[silence]` markers instead); `--no-speech-thold`/`--vad-threshold` do not suppress it (whisper is confident) | `-vmsd 10` caps VAD speech chunks so one cue cannot stretch; weak models (tiny/base/small) yield only candidates — the gate re-decodes each candidate window (0.5 s pad, gaps ≤ 1.0 s merged) with the medium model, no-translate and no-VAD, where no-voice audio comes out as markers such as `'(music)'`/`'[silence]'` (a *translating* decode hallucinates fluent target-language sentences over music, and even no-translate hallucinates when fed short VAD chunks — the full-window decode is what produces the markers); for translating runs a second, translate decode supplies the text and a segment survives only where it overlaps detected speech; cues are remapped back to video time; marker-only segments are dropped on every path | `gate` / `gate_notranslate` / `gate_marker` / `medium_pass` fake-CLI modes + `_is_speech_text` asserts |
 
 Known non-issues (checked, valid behavior):
 

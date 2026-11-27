@@ -3,7 +3,9 @@
 Generate `.srt` subtitles from video files. Local transcription with
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) — no API key. Audio
 extraction is handled by PyAV (no system ffmpeg dependency). Runs on CPU or
-AMD GPU via the Vulkan backend (`radv`).
+GPU via the Vulkan backend (`radv`): `auto` probes the built `whisper-cli`
+for a usable GPU and uses it first, falling back to CPU (with a log line)
+when none is found.
 
 Non-English speech is automatically translated to English in the same pass
 (Whisper `translate` task).
@@ -34,7 +36,7 @@ make run VIDEO=video.mp4
 | `-o` | `<video>.srt` | Output path |
 | `-m` | `base` | Whisper model size (bigger = more accurate) |
 | `-l` | auto-detect | Source language code, e.g. `ja`, `th`, `en` |
-| `--device` | `auto` | `cpu` / `vulkan` / `auto` (Vulkan GPU if available, else CPU) |
+| `--device` | `auto` | `cpu` / `vulkan` / `auto` (GPU if the built binary finds one, else CPU) |
 | `--no-translate` | off | Keep original language instead of English output |
 
 Models (ggml format) download on first use into `./models/`
@@ -56,13 +58,37 @@ UTF-8 text.
 
 ## Notes
 
-- `base` is too weak for many languages (e.g. Japanese); use `small` or
-  `medium` for non-English content.
-- Silero VAD is enabled, so silent gaps produce no segments.
+- Device auto-detection: `auto` first probes the built `whisper-cli` itself
+  (its backend init reports the Vulkan devices it found), falls back to
+  `vulkaninfo --summary` when that output is unparseable, and otherwise uses
+  CPU with a visible log line. The probe has a 30 s timeout, so a wedged
+  driver cannot hang startup.
+- Silero VAD is enabled, so silent gaps produce no segments. On top of
+  that, weak models (`tiny`/`base`/`small`) only yield *candidate* cues:
+  a gate re-decodes each candidate window with the `medium` model and a
+  cue survives only where the gate decodes actual speech — whisper
+  otherwise invents subtitles over music, room ambience, and foreign
+  speech. First use downloads the `medium` model (~1.5 GB); weak-model
+  runs take extra time but not double (the gate re-decodes only the
+  candidate windows, not the whole video).
+- The gate runs twice: a no-translate, no-VAD *detect* pass, then (for
+  translating runs) a *text* pass. Both details matter: a translating
+  model hallucinates fluent sentences in the target language over music,
+  and even a no-translate decode hallucinates when VAD feeds it short
+  chunks — run over the full window instead, the model writes markers
+  such as `(music)` or `[silence]` where there is no voice, and those
+  are dropped. The text pass only keeps segments that overlap a detected
+  speech segment, and the cues (text and timestamps) come from it,
+  remapped from gate time back to the video. Non-translating runs need
+  only the detect pass, whose text is the output itself.
+- Strong models (`medium`, `large-v3`) skip the gate and run a single
+  pass, but are still filtered to drop marker-only segments, so a run
+  over music-only audio yields no cues.
 - whisper-cli reloads the model on each run (~1 s); fine for one-shot
   subtitle generation.
 - Progress: the CLI prints a percentage, the web UI shows a progress bar
-  (updates per completed segment).
+  (updates per completed segment): main pass 0–70 %, gate detect 70–85
+  %, gate text 85–100 %.
 
 ## Layout
 

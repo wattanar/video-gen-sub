@@ -3,7 +3,9 @@
 The transcriber checks use a fake whisper-cli and fake model files, so they
 need no model download and no GPU.
 """
+import contextlib
 import http.server
+import io
 import locale
 import os
 import pathlib
@@ -11,6 +13,7 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 import wave
 
 import av
@@ -42,16 +45,44 @@ assert segments_to_srt([]) == ""
 
 FAKE_CLI = r'''#!{python}
 import json, os, sys, time
-out = sys.argv[sys.argv.index("-of") + 1]
+open(os.environ.get("FAKE_CALLS", os.devnull), "a").write("1\n")
+open(os.environ.get("FAKE_ARGV", os.devnull), "a").write(
+    " ".join(sys.argv[1:]) + "\n")
 mode = os.environ["FAKE_MODE"]
+if "-of" not in sys.argv:
+    # device-probe invocation (no -of): report devices per mode, exit 0
+    if mode == "gpu_ok":
+        print("ggml_vulkan: Found 1 Vulkan devices:", file=sys.stderr)
+        print("ggml_vulkan: 0 = FAKE GPU (fake)", file=sys.stderr)
+    sys.exit(0)
+out = sys.argv[sys.argv.index("-of") + 1]
+argv = sys.argv
+gate = "medium" in argv[argv.index("-m") + 1]
+translate = "--translate" in argv
+if mode == "gpu_ok":
+    mode = "ok"
+if mode == "probehang":
+    time.sleep(120)
+    sys.exit(0)
 if mode == "ok":
-    print("[00:00:01.000 --> 00:00:02.000]   hello", flush=True)
-    print("[00:00:03.000 --> 00:00:04.000]   world", flush=True)
-    json.dump({"transcription": [
-        {"offsets": {"from": 1000, "to": 2000}, "text": " hello "},
-        {"offsets": {"from": 2500, "to": 3000}, "text": "   "},
-        {"offsets": {"from": 3000, "to": 4000}, "text": "world"},
-    ]}, open(out + ".json", "w"))
+    if gate:
+        if translate:
+            print("[00:00:01.050 --> 00:00:01.850]   hello", flush=True)
+            print("[00:00:02.200 --> 00:00:02.850]   world", flush=True)
+            segs = [{"offsets": {"from": 1050, "to": 1850}, "text": "hello"},
+                    {"offsets": {"from": 2200, "to": 2850}, "text": "world"}]
+        else:
+            print("[00:00:01.100 --> 00:00:01.900]   hello", flush=True)
+            print("[00:00:02.100 --> 00:00:02.900]   world", flush=True)
+            segs = [{"offsets": {"from": 1000, "to": 1900}, "text": "\u3053\u3093\u306b\u3061\u3063"},
+                    {"offsets": {"from": 2100, "to": 2900}, "text": "\u4e16\u754c"}]
+    else:
+        print("[00:00:01.000 --> 00:00:02.000]   hello", flush=True)
+        print("[00:00:03.000 --> 00:00:04.000]   world", flush=True)
+        segs = [{"offsets": {"from": 1000, "to": 2000}, "text": " hello "},
+                {"offsets": {"from": 2500, "to": 3000}, "text": "   "},
+                {"offsets": {"from": 3000, "to": 4000}, "text": "world"}]
+    json.dump({"transcription": segs}, open(out + ".json", "w"))
 elif mode == "unknown_lang":
     print("whisper_lang_id: unknown language 'zz'")
     print("error: unknown language 'zz'")
@@ -68,6 +99,40 @@ elif mode == "newline":
     json.dump({"transcription": [
         {"offsets": {"from": 1000, "to": 2000}, "text": " hello\nworld  \n "},
     ]}, open(out + ".json", "w"))
+elif mode == "gate":
+    if gate:
+        if translate:
+            segs = [{"offsets": {"from": 1150, "to": 1850}, "text": " real_en "},
+                    {"offsets": {"from": 2200, "to": 2800},
+                     "text": " I'm not sure if it's true. "}]
+        else:
+            segs = [{"offsets": {"from": 1100, "to": 1900}, "text": " \u672c\u5f53 "}]
+    else:
+        segs = [{"offsets": {"from": 1000, "to": 2000}, "text": " keep "},
+                {"offsets": {"from": 10000, "to": 20000}, "text": " drop "}]
+    json.dump({"transcription": segs}, open(out + ".json", "w"))
+elif mode == "gate_marker":
+    if gate:
+        if translate:
+            segs = [{"offsets": {"from": 1100, "to": 1900},
+                     "text": " I'm not sure if it's true. "}]
+        else:
+            segs = [{"offsets": {"from": 1100, "to": 1900}, "text": " (music) "},
+                    {"offsets": {"from": 10100, "to": 10900}, "text": " [silence] "}]
+    else:
+        segs = [{"offsets": {"from": 1000, "to": 2000}, "text": " keep "},
+                {"offsets": {"from": 10000, "to": 20000}, "text": " drop "}]
+    json.dump({"transcription": segs}, open(out + ".json", "w"))
+elif mode == "gate_notranslate":
+    if gate:
+        segs = [{"offsets": {"from": 1100, "to": 1900}, "text": " \u672c\u5f53 "}]
+    else:
+        segs = [{"offsets": {"from": 1000, "to": 2000}, "text": " keep "}]
+    json.dump({"transcription": segs}, open(out + ".json", "w"))
+elif mode == "medium_pass":
+    segs = [{"offsets": {"from": 1000, "to": 2000}, "text": " keep "},
+            {"offsets": {"from": 3000, "to": 4000}, "text": " (music) "}]
+    json.dump({"transcription": segs}, open(out + ".json", "w"))
 elif mode == "badfields":
     print("done", flush=True)
     json.dump({"transcription": [{"text": "x"}]}, open(out + ".json", "w"))
@@ -123,7 +188,7 @@ def setup_fake(tmp, mode):
     cli.chmod(0o755)
     models = tmp / "models"
     models.mkdir(exist_ok=True)
-    for name in ("ggml-base.bin", transcriber.VAD_MODEL_NAME):
+    for name in ("ggml-base.bin", "ggml-medium.bin", transcriber.VAD_MODEL_NAME):
         (models / name).write_bytes(b"")
     transcriber.MODELS_DIR = models
     os.environ["WHISPER_CLI"] = str(cli)
@@ -156,13 +221,26 @@ with tempfile.TemporaryDirectory() as td:
     four_s = write_wav(tmp / "four_s.wav", SAMPLE_RATE, np.zeros(4 * SAMPLE_RATE))
 
     setup_fake(tmp, "ok")
+    # base is a weak model: the main pass yields candidates, the gate
+    # re-decodes their merged window [0.5, 4.5] (of the 4 s input) with
+    # the medium model. The no-translate detect pass decides where there
+    # is speech; the translate text pass provides the cue text (its
+    # timestamps are what end up in the SRT) and is remapped to video
+    # time.
     assert list(transcribe(str(four_s), "base", device="cpu")) == [
-        Segment(1.0, 2.0, "hello"),
-        Segment(3.0, 4.0, "world"),
+        Segment(1.55, 2.35, "hello"),
+        Segment(2.7, 3.35, "world"),
     ]
     fractions = []
     list(transcribe(str(four_s), "base", device="cpu", progress_callback=fractions.append))
-    assert fractions == [0.5, 1.0], fractions
+    expected = [
+        0.7 * 0.5, 0.7 * 1.0,
+        0.7 + 0.3 * 0.5 * 1.9 / 3.5, 0.7 + 0.3 * 0.5 * 2.9 / 3.5,
+        0.7 + 0.3 * (0.5 + 0.5 * 1.85 / 3.5),
+        0.7 + 0.3 * (0.5 + 0.5 * 2.85 / 3.5),
+    ]
+    assert len(fractions) == len(expected), fractions
+    assert all(abs(a - b) < 1e-9 for a, b in zip(fractions, expected)), fractions
 
     setup_fake(tmp, "unknown_lang")
     expect_raises(RuntimeError, "unknown language 'zz'",
@@ -189,12 +267,57 @@ with tempfile.TemporaryDirectory() as td:
     # must stay a single line.
     setup_fake(tmp, "newline")
     segs = list(transcribe(str(four_s), "base", device="cpu"))
-    assert segs == [Segment(1.0, 2.0, "hello world")], segs
+    assert segs == [Segment(1.5, 2.5, "hello world")], segs
     assert segments_to_srt(segs) == (
         "1\n"
-        "00:00:01,000 --> 00:00:02,000\n"
+        "00:00:01,500 --> 00:00:02,500\n"
         "hello world\n"
     )
+
+    # Hallucination gate: the main (base) pass emits a cue over a
+    # non-speech stretch ("drop", 10-20 s). The gate's no-translate detect
+    # pass finds speech only in the first window, and the translate text
+    # pass is kept only where it overlaps that detection — so the real
+    # cue survives (remapped from gate time back to video time) and the
+    # hallucinated text segment is dropped. The gate is independent of the
+    # language setting.
+    setup_fake(tmp, "gate")
+    segs = list(transcribe(str(four_s), "base", device="cpu"))
+    assert segs == [Segment(1.65, 2.35, "real_en")], segs
+    # language="en" suppresses translating, so the single no-translate gate
+    # pass provides both detection and text.
+    segs = list(transcribe(str(four_s), "base", language="en", device="cpu"))
+    assert segs == [Segment(1.6, 2.4, "\u672c\u5f53")], segs
+
+    # Same, for an explicitly non-translating run: one gate pass, source
+    # text in the cues.
+    setup_fake(tmp, "gate_notranslate")
+    segs = list(transcribe(str(four_s), "base", device="cpu",
+                           translate_to_english=False))
+    assert segs == [Segment(1.6, 2.4, "\u672c\u5f53")], segs
+
+    # A gate window where the detect pass decodes only markers
+    # ('(music)', '[silence]') yields no cue at all — even though the text
+    # pass would happily hallucinate one.
+    setup_fake(tmp, "gate_marker")
+    assert list(transcribe(str(four_s), "base", device="cpu")) == []
+
+    # A strong model runs a single pass: no gate, but marker-only
+    # segments are still dropped.
+    setup_fake(tmp, "medium_pass")
+    segs = list(transcribe(str(four_s), "medium", device="cpu"))
+    assert segs == [Segment(1.0, 2.0, "keep")], segs
+
+    # Marker detection: whole-segment markers are not speech.
+    from transcriber import _is_speech_text
+    assert _is_speech_text("(music)") is False
+    assert _is_speech_text("(♪ BGM)") is False
+    assert _is_speech_text("[silence]") is False
+    assert _is_speech_text("♪") is False
+    assert _is_speech_text("") is False
+    assert _is_speech_text("   ") is False
+    assert _is_speech_text("hello") is True
+    assert _is_speech_text("สวัสดี") is True
 
     # whisper-cli exiting 0 with unusable JSON is a transcribe error
     # (RuntimeError), not a schema leak (KeyError/JSONDecodeError).
@@ -259,6 +382,94 @@ with tempfile.TemporaryDirectory() as td:
     assert upload_state.result_for_upload(
         upload_state.make_result("clip.mp4", b_v1, "SRT-b"), "clip.mp4", b_v1) is not None
 
+    # --- Device resolution: auto prefers a usable GPU, then CPU ---
+    # The probe resolves the binary via _whisper_cli(), so the fake CLI
+    # stands in for the real one: it either prints the `ggml_vulkan:`
+    # device line (GPU), prints nothing (inconclusive probe), or sleeps
+    # past the injected timeout (wedged probe).
+    calls_file, argv_file = tmp / "calls", tmp / "argv"
+    os.environ["FAKE_CALLS"] = str(calls_file)
+    os.environ["FAKE_ARGV"] = str(argv_file)
+    empty_path = tmp / "empty_path"
+    empty_path.mkdir(exist_ok=True)
+    vi_dir = tmp / "vi"
+    vi_dir.mkdir(exist_ok=True)
+    vi = vi_dir / "vulkaninfo"
+    vi.write_text("#!/bin/sh\nexit 0\n")
+    vi.chmod(0o755)
+    old_path = os.environ.get("PATH", "")
+
+    def reset_device():
+        transcriber._resolved_device = transcriber._UNPROBED
+
+    try:
+        # auto + the binary reports a GPU -> device 0: exactly one probe,
+        # and every pass receives --device 0.
+        setup_fake(tmp, "gpu_ok")
+        reset_device()
+        assert transcriber._resolve_device("auto") == 0
+        assert sum(1 for _ in open(calls_file)) == 1
+        calls_file.unlink()
+        argv_file.unlink()
+        assert list(transcribe(str(four_s), "base", device="auto")) == [
+            Segment(1.55, 2.35, "hello"), Segment(2.7, 3.35, "world")]
+        argv = argv_file.read_text().splitlines()
+        assert len(argv) == 3, argv
+        assert all("--device 0" in line and "--no-gpu" not in line
+                   for line in argv), argv
+
+        # auto + no GPU anywhere (binary inconclusive, no vulkaninfo)
+        # -> CPU: --no-gpu on every pass, visible log line. The "ok" fake
+        # reports no `ggml_vulkan:` device line, so the binary probe is
+        # inconclusive and the missing vulkaninfo decides: CPU.
+        setup_fake(tmp, "ok")
+        reset_device()
+        os.environ["PATH"] = str(empty_path)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert transcriber._resolve_device("auto") is None
+        assert "No GPU" in buf.getvalue(), buf.getvalue()
+        argv_file.unlink(missing_ok=True)  # drop the probe's argv line
+        assert list(transcribe(str(four_s), "base", device="auto")) == [
+            Segment(1.55, 2.35, "hello"), Segment(2.7, 3.35, "world")]
+        argv = argv_file.read_text().splitlines()
+        assert len(argv) == 3, argv
+        assert all("--no-gpu" in line for line in argv), argv
+
+        # auto + binary inconclusive but vulkaninfo present -> GPU
+        # (the fallback probe decides).
+        setup_fake(tmp, "ok")
+        reset_device()
+        os.environ["PATH"] = str(vi_dir)
+        assert transcriber._resolve_device("auto") == 0
+
+        # wedged probe (sleeps past the injected timeout) -> no GPU, no hang.
+        setup_fake(tmp, "probehang")
+        reset_device()
+        os.environ["PATH"] = str(empty_path)
+        t0 = time.monotonic()
+        assert transcriber._resolve_device("auto", timeout=0.5) is None
+        assert time.monotonic() - t0 < 10
+
+        # explicit vulkan without a GPU -> RuntimeError (existing contract).
+        setup_fake(tmp, "nogpu")
+        reset_device()
+        expect_raises(RuntimeError, "no Vulkan device found",
+                      lambda: transcriber._resolve_device("vulkan"))
+
+        # cpu never probes.
+        setup_fake(tmp, "ok")
+        reset_device()
+        calls_file.unlink(missing_ok=True)
+        assert transcriber._resolve_device("cpu") is None
+        assert not calls_file.exists()
+        list(transcribe(str(four_s), "base", device="cpu"))
+        assert sum(1 for _ in open(calls_file)) == 3
+    finally:
+        os.environ["PATH"] = old_path
+        os.environ.pop("FAKE_CALLS", None)
+        os.environ.pop("FAKE_ARGV", None)
+
     # Last test: the parent's locale must not affect decoding of whisper's
     # UTF-8 output (LC_ALL=C deployments used to raise UnicodeDecodeError
     # and kill a valid transcription mid-run). Note: setting LC_CTYPE in
@@ -268,7 +479,7 @@ with tempfile.TemporaryDirectory() as td:
     old_ctype = locale.setlocale(locale.LC_CTYPE, "C")
     try:
         segs = list(transcribe(str(four_s), "base", device="cpu"))
-        assert segs == [Segment(1.0, 2.0, "สวัสดี โลก")], segs
+        assert segs == [Segment(1.5, 2.5, "สวัสดี โลก")], segs
     finally:
         locale.setlocale(locale.LC_CTYPE, old_ctype)
 
