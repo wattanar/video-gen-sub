@@ -2,7 +2,7 @@
 """CLI: generate .srt from a video file.
 
 Usage:
-    python app.py video.mp4 [-o subtitles.srt] [-m base] [-l th]
+    python app.py video.mp4 [-o subtitles.srt] [-m large-v3] [-l th]
 """
 import argparse
 import pathlib
@@ -15,8 +15,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Generate .srt from a video.")
     p.add_argument("video", help="Input video file (mp4, mkv, mov, webm, ...)")
     p.add_argument("-o", "--output", help="Output .srt path (default: <video>.srt)")
-    p.add_argument("-m", "--model", default="base", choices=MODEL_SIZES,
-                   help="Whisper model size (default: base)")
+    p.add_argument("-m", "--model", default="large-v3", choices=MODEL_SIZES,
+                   help="Whisper model size (default: large-v3)")
     p.add_argument("-l", "--language", default=None,
                    help="Language code e.g. 'th', 'en' (default: auto-detect)")
     p.add_argument("--no-translate", action="store_true",

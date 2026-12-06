@@ -34,14 +34,14 @@ make run VIDEO=video.mp4
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `-o` | `<video>.srt` | Output path |
-| `-m` | `base` | Whisper model size (bigger = more accurate) |
+| `-m` | `large-v3` | Whisper model size (bigger = more accurate) |
 | `-l` | auto-detect | Source language code, e.g. `ja`, `th`, `en` |
 | `--device` | `auto` | `cpu` / `vulkan` / `auto` (GPU if the built binary finds one, else CPU) |
 | `--no-translate` | off | Keep original language instead of English output |
 
 Models (ggml format) download on first use into `./models/`
-(~74 MB `tiny`, ~148 MB `base`, ~466 MB `small`, ~1.5 GB `medium`) plus the
-~0.9 MB silero VAD model.
+(~74 MB `tiny`, ~148 MB `base`, ~466 MB `small`, ~1.5 GB `medium`,
+~3.1 GB `large-v3`) plus the ~0.9 MB silero VAD model.
 
 ## Web UI
 

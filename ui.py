@@ -13,7 +13,7 @@ import upload_state
 st.title("Video to SRT")
 
 with st.sidebar:
-    model_size = st.selectbox("Model", MODEL_SIZES, index=1)
+    model_size = st.selectbox("Model", MODEL_SIZES, index=MODEL_SIZES.index("large-v3"))
     language = st.text_input("Language code (blank = auto-detect)", "")
     device = st.selectbox("Device", ["auto", "cpu", "vulkan"])
     translate = st.checkbox("Translate to English", value=True)

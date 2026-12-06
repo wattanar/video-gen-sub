@@ -399,7 +399,7 @@ def _gate_pass(td: str, cli: str, gate_model: pathlib.Path, vad: str,
     return _remap(windows, offsets, lens, segs)
 
 
-def transcribe(video_path: "str | BinaryIO", model_size: str = "base",
+def transcribe(video_path: "str | BinaryIO", model_size: str = "large-v3",
                language: Optional[str] = None,
                device: str = "auto",
                translate_to_english: bool = True,
@@ -490,7 +490,7 @@ def segments_to_srt(segments: list[Segment]) -> str:
 
 
 def video_to_srt(video_path: str, output_path: Optional[str] = None,
-                 model_size: str = "base", language: Optional[str] = None,
+                 model_size: str = "large-v3", language: Optional[str] = None,
                  device: str = "auto",
                  translate_to_english: bool = True,
                  progress_callback: Optional[Callable[[float], None]] = None,
