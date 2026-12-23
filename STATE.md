@@ -44,15 +44,16 @@ part files, complete output).
 ## 2. Transcribe job (`transcriber.transcribe`)
 
 One generator run = up to three whisper-cli child processes (the main
-decode, and — for weak models (tiny/base/small) — a medium-model
+decode, and — for gated models (tiny/base/small/medium) — a medium-model
 gate: a no-translate detect decode of the candidate windows plus,
-for translating runs, a text decode) plus one temp dir.
+for translating runs, a text decode) plus one temp dir. Ungated
+(`large-v3`) runs one pass covering progress 0.0-1.0.
 
 | State | Meaning |
 |---|---|
 | `RESOLVE` | Locate `whisper-cli`, ensure model + VAD model, resolve device |
 | `DECODE` | PyAV decodes audio to 16 kHz mono WAV in temp dir |
-| `RUN` | whisper-cli alive; stdout streamed line-by-line; the main pass emits progress over 0.0-0.7, the gate detect pass over 0.7-0.85, the gate text pass over 0.85-1.0 |
+| `RUN` | whisper-cli alive; stdout streamed line-by-line; gated runs emit progress over 0.0-0.7 (main), 0.7-0.85 (gate detect), 0.85-1.0 (gate text); ungated runs emit over 0.0-1.0. Every pass reports 1.0 on completion, so a trailing silent stretch still reaches the pass end (previously ungated runs capped at 0.7 and appeared stuck) |
 | `EXITED` | Child terminated normally (code 0 or error) |
 | `KILLED` | Child killed because the consumer stopped early (callback exception, `break`, Ctrl-C) |
 | `YIELDING` | Segments yielded from parsed JSON (child is already done here) |
@@ -92,7 +93,7 @@ Invariants:
   `start` at 0, keeping `end > start`). Without it, an audio track
   delayed by seconds in the container put every cue that many seconds
   before the sound it describes.
-- **Every yielded cue is backed by actual speech.** For weak models the
+- **Every yielded cue is backed by actual speech.** For gated models the
   main pass yields only candidates. The gate re-decodes each candidate
   window (0.5 s padding, gaps ≤ 1.0 s merged) with the medium model in
   two steps, because a *translating* decode hallucinates fluent
@@ -123,8 +124,9 @@ come from the text pass, remapped to video time; a `language="en"` run
 uses the single no-translate detect pass for text as well),
 `gate_notranslate` (non-translating run → one detect pass, source text
 in the cues), `gate_marker` (detect pass decodes only markers → no cues
-even though the text pass would hallucinate one), `medium_pass` (strong
-model → single pass, markers still dropped), plus `_is_speech_text`
+even though the text pass would hallucinate one), `gate` with `medium` (medium is gated too), `medium_pass`
+(large-v3 → single pass, markers still dropped, progress reaches
+1.0), plus `_is_speech_text`
 unit asserts.
 
 ## 3. SRT writer (`format_timestamp`, `segments_to_srt`)
@@ -235,7 +237,8 @@ name same content → not shown; no result → not shown).
 | 4 | Transcribe job (stdout) | Parent locale ≠ UTF-8 → `UnicodeDecodeError` mid-run, killing a valid transcription (child killed by `finally`) | Reproduced in-process: after `setlocale(LC_CTYPE, "C")`, `Popen(text=True)` decodes the pipe as `ANSI_X3.4-1968`; on stock CPython 3.9–3.12 any `LC_ALL=C` deployment does this at startup | `Popen(..., encoding="utf-8", errors="replace")` | `utf8` fake-CLI mode under in-process `LC_CTYPE=C` (kept last: it flips the process' default text encoding) |
 | 5 | Device resolution | `vulkaninfo --summary` with no timeout could hang startup | `subprocess.run` without timeout on a user-supplied-by-the-driver external binary | 30 s timeout (injectable); `TimeoutExpired`/`OSError` → treated as no GPU | `check.py` device matrix (wedged fake past injected 0.5 s timeout) |
 | 7 | Decode (`_decode_to_wav`) | Cues shifted by the audio track's container offset: decode concatenated audio frames ignoring presentation timestamps, so whisper's WAV-relative times were emitted as video times. Reproduced on an MP4 whose audio starts at 1.936 s (speech at 2.24 s in the player): base/gate and medium cues both landed at 0.0–0.39 s | `_decode_to_wav` returns `(duration, audio_start - video_start)`; `transcribe` shifts every yielded cue by it (clamped at 0) | `delayed` test in `check.py` (PyAV-encoded MP4, audio pts 2.0 s ahead → offset 1.936, fake-CLI cues shifted through the gate) |
-| 6 | Transcribe job | Cues shown where no one speaks: the VAD passes ambient audio as speech and whisper hallucinates a phrase it then repeats — a single cue stretched over minutes of silence; the weak model also mis-decodes foreign speech as junk in its own language | Reproduced on the user's 2.5-h video: 111 of 132 cues were the same hallucinated phrase over BGM (all VAD-flagged "speech" windows are music — confirmed by a medium-model re-decode writing `(♪ BGM)`/`(music)`/`[silence]` markers instead); `--no-speech-thold`/`--vad-threshold` do not suppress it (whisper is confident) | `-vmsd 10` caps VAD speech chunks so one cue cannot stretch; weak models (tiny/base/small) yield only candidates — the gate re-decodes each candidate window (0.5 s pad, gaps ≤ 1.0 s merged) with the medium model, no-translate and no-VAD, where no-voice audio comes out as markers such as `'(music)'`/`'[silence]'` (a *translating* decode hallucinates fluent target-language sentences over music, and even no-translate hallucinates when fed short VAD chunks — the full-window decode is what produces the markers); for translating runs a second, translate decode supplies the text and a segment survives only where it overlaps detected speech; cues are remapped back to video time; marker-only segments are dropped on every path | `gate` / `gate_notranslate` / `gate_marker` / `medium_pass` fake-CLI modes + `_is_speech_text` asserts |
+| 6 | Transcribe job | Cues shown where no one speaks: the VAD passes ambient audio as speech and whisper hallucinates a phrase it then repeats — a single cue stretched over minutes of silence; the weak model also mis-decodes foreign speech as junk in its own language | Reproduced on the user's 2.5-h video: 111 of 132 cues were the same hallucinated phrase over BGM (all VAD-flagged "speech" windows are music — confirmed by a medium-model re-decode writing `(♪ BGM)`/`(music)`/`[silence]` markers instead); `--no-speech-thold`/`--vad-threshold` do not suppress it (whisper is confident) | `-vmsd 10` caps VAD speech chunks so one cue cannot stretch; gated models (tiny/base/small/medium) yield only candidates — the gate re-decodes each candidate window (0.5 s pad, gaps ≤ 1.0 s merged) with the medium model, no-translate and no-VAD, where no-voice audio comes out as markers such as `'(music)'`/`'[silence]'` (a *translating* decode hallucinates fluent target-language sentences over music, and even no-translate hallucinates when fed short VAD chunks — the full-window decode is what produces the markers); for translating runs a second, translate decode supplies the text and a segment survives only where it overlaps detected speech; cues are remapped back to video time; marker-only segments are dropped on every path | `gate` / `gate_notranslate` / `gate_marker` / `medium_pass` (large-v3 single pass) fake-CLI modes + `_is_speech_text` asserts |
+| 8 | Progress (`_whisper_pass` / `transcribe`) | Progress appeared stuck at ~68 % on a 5 h `medium` run, then `Wrote` appeared: ungated runs mapped the main pass through `_MAIN_SHARE` (0.7), so progress could never exceed 70 %, and no completion report was emitted after the last segment print, so a trailing silent stretch left the bar short of the pass end | `_whisper_pass` reports `progress_callback(1.0)` on completion; `transcribe` uses share 1.0 for ungated models (gated runs keep 0.7/0.85/1.0) | `ok` progress expectations (final 0.7/0.85/1.0 reports) and `medium_pass` asserting `fractions == [1.0]` for large-v3 |
 
 Known non-issues (checked, valid behavior):
 

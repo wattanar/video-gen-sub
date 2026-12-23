@@ -2,10 +2,11 @@
 
 Runs `whisper-cli` as a subprocess: PyAV decodes the video to a 16 kHz
 mono WAV, whisper.cpp runs silero VAD + (translate) transcription, and the
-JSON output is parsed into segments. Weak models run a second pass (a
-medium model re-decodes each candidate window) so that only cues backed
-by actual speech survive: whisper otherwise invents subtitles over music
-and foreign speech with high confidence.
+JSON output is parsed into segments. Gated models (tiny/base/small/
+medium) run a second pass (a medium model re-decodes each candidate
+window) so that only cues backed by actual speech survive: whisper
+otherwise invents subtitles over music and foreign speech with high
+confidence.
 """
 from __future__ import annotations
 
@@ -34,9 +35,14 @@ _VAD_MODEL_URL = f"https://huggingface.co/ggml-org/whisper-vad/resolve/main/{VAD
 
 _SEG_LINE = re.compile(r"--> (\d+):(\d+):(\d+)\.(\d+)\]")
 
-# Models weak enough to need a stronger gate pass over their candidates.
+# Models that only yield candidates: a gate re-decodes each candidate
+# window with the medium model (no-translate, no-VAD), where no-voice
+# audio comes out as markers instead of hallucinated fluent text.
+# This includes medium itself: its translate+VAD pass hallucinates
+# over music just like the weak models do. Only large-v3 runs a
+# single pass (the medium gate would be weaker than the main model).
 GATE_MODEL = "medium"
-_WEAK_SIZES = ("tiny", "base", "small")
+_GATED_SIZES = ("tiny", "base", "small", "medium")
 # Gate window padding (s) and the gap (s) at which separate candidate
 # windows are merged into one.
 _GATE_PAD = 0.5
@@ -277,6 +283,11 @@ def _whisper_pass(td: str, cli: str, model: str, vad: str, wav: pathlib.Path,
                 pos = h * 3600 + mm * 60 + s + frac / 1000
                 progress_callback(min(1.0, pos / duration))
         proc.wait()
+        # Segment prints only fire when a cue is emitted, so a trailing
+        # silent stretch leaves progress short of the pass end; report
+        # completion explicitly so callers always reach the pass's share.
+        if progress_callback and duration > 0:
+            progress_callback(1.0)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -361,7 +372,7 @@ def _gate_pass(td: str, cli: str, gate_model: pathlib.Path, vad: str,
                windows: list[tuple[float, float]],
                language: str, translate: bool, device_id: Optional[int],
                progress: Optional[Callable[[float], None]]) -> list[tuple[int, int, str]]:
-    """Re-decode the candidate windows with a stronger model and return
+    """Re-decode the candidate windows with the gate model (medium) and return
     speech-only cues remapped to video time as (from_ms, to_ms, text).
 
     whisper in translate mode hallucinates fluent sentences over
@@ -437,36 +448,37 @@ def transcribe(video_path: "str | BinaryIO", model_size: str = "large-v3",
     Raises ValueError if the input has no audio, RuntimeError if whisper-cli
     fails or writes no transcript.
 
-    progress_callback, if given, receives a fraction 0.0-1.0: the main
-    pass covers 0.0-_MAIN_SHARE and (for weak models) the gate pass the
-    rest; a strong-model run covers 0.0-1.0 in one pass.
+    progress_callback, if given, receives a fraction 0.0-1.0: for a
+    gated model the main pass covers 0.0-_MAIN_SHARE and the gate pass
+    the rest; for an ungated model (large-v3) the single pass covers
+    0.0-1.0. Every pass reports 1.0 on completion, so progress always
+    reaches the pass's end even when the trailing audio is silent.
 
     Cues must correspond to audible speech: whisper hallucinates fluent
     phrases over non-speech audio (music, ambience, room tone) with high
     confidence — even when translating, and even without translating when
-    fed short VAD chunks — and a weak model mis-decodes foreign speech
-    as junk. So a weak model (tiny/base/small) only yields candidates;
-    a gate re-decodes each candidate window with the medium model,
-    no-translate and no-VAD: over the full window that mode writes
-    markers such as '(music)' or '[silence]' where there is no voice
-    and speech where there is. A cue survives only where that detector
-    decodes speech; for translating runs the cue text comes from a
-    second, translate decode whose segments must overlap a detected
-    speech segment. That gate downloads the medium model (~1.5 GB) on
-    first use and takes extra time. Strong models (medium/large-v3)
-    run a single pass and are still filtered to drop marker-only
-    segments.
+    fed short VAD chunks. So gated models (tiny/base/small/medium) only
+    yield candidates; a gate re-decodes each candidate window with the
+    medium model, no-translate and no-VAD: over the full window that
+    mode writes markers such as '(music)' or '[silence]' where there is
+    no voice and speech where there is. A cue survives only where that
+    detector decodes speech; for translating runs the cue text comes
+    from a second, translate decode whose segments must overlap a
+    detected speech segment. That gate downloads the medium model
+    (~1.5 GB) on first use and takes extra time. large-v3 runs a single
+    pass and is still filtered to drop marker-only segments.
     """
     cli = _whisper_cli()
     model = _ensure_model(model_size)
     vad = _ensure_vad_model()
     device_id = _resolve_device(device)
     translate = translate_to_english and (language is None or language.lower() != "en")
-    gated = model_size in _WEAK_SIZES
+    gated = model_size in _GATED_SIZES
+    main_share = _MAIN_SHARE if gated else 1.0
 
     def main_progress(fraction: float) -> None:
         if progress_callback is not None:
-            progress_callback(_MAIN_SHARE * fraction)
+            progress_callback(main_share * fraction)
 
     def gate_progress(fraction: float) -> None:
         if progress_callback is not None:

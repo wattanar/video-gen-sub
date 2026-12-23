@@ -57,7 +57,7 @@ if "-of" not in sys.argv:
     sys.exit(0)
 out = sys.argv[sys.argv.index("-of") + 1]
 argv = sys.argv
-gate = "medium" in argv[argv.index("-m") + 1]
+gate = "gate.wav" in argv[argv.index("-f") + 1]
 translate = "--translate" in argv
 if mode == "gpu_ok":
     mode = "ok"
@@ -216,7 +216,7 @@ def setup_fake(tmp, mode):
     cli.chmod(0o755)
     models = tmp / "models"
     models.mkdir(exist_ok=True)
-    for name in ("ggml-base.bin", "ggml-medium.bin", transcriber.VAD_MODEL_NAME):
+    for name in ("ggml-base.bin", "ggml-medium.bin", "ggml-large-v3.bin", transcriber.VAD_MODEL_NAME):
         (models / name).write_bytes(b"")
     transcriber.MODELS_DIR = models
     os.environ["WHISPER_CLI"] = str(cli)
@@ -261,11 +261,14 @@ with tempfile.TemporaryDirectory() as td:
     ]
     fractions = []
     list(transcribe(str(four_s), "base", device="cpu", progress_callback=fractions.append))
+    # Each pass also reports its own completion (1.0 mapped through the
+    # pass's share), so progress always reaches 0.7 / 0.85 / 1.0 even
+    # when the trailing audio prints no segment.
     expected = [
-        0.7 * 0.5, 0.7 * 1.0,
-        0.7 + 0.3 * 0.5 * 1.9 / 3.5, 0.7 + 0.3 * 0.5 * 2.9 / 3.5,
+        0.7 * 0.5, 0.7 * 1.0, 0.7,
+        0.7 + 0.3 * 0.5 * 1.9 / 3.5, 0.7 + 0.3 * 0.5 * 2.9 / 3.5, 0.85,
         0.7 + 0.3 * (0.5 + 0.5 * 1.85 / 3.5),
-        0.7 + 0.3 * (0.5 + 0.5 * 2.85 / 3.5),
+        0.7 + 0.3 * (0.5 + 0.5 * 2.85 / 3.5), 1.0,
     ]
     assert len(fractions) == len(expected), fractions
     assert all(abs(a - b) < 1e-9 for a, b in zip(fractions, expected)), fractions
@@ -330,11 +333,21 @@ with tempfile.TemporaryDirectory() as td:
     setup_fake(tmp, "gate_marker")
     assert list(transcribe(str(four_s), "base", device="cpu")) == []
 
-    # A strong model runs a single pass: no gate, but marker-only
-    # segments are still dropped.
-    setup_fake(tmp, "medium_pass")
+    # medium is gated too: its main pass yields candidates and the
+    # (same-model) no-translate/no-VAD gate decides what is speech.
+    setup_fake(tmp, "gate")
     segs = list(transcribe(str(four_s), "medium", device="cpu"))
+    assert segs == [Segment(1.65, 2.35, "real_en")], segs
+
+    # Only large-v3 runs a single pass: no gate, but marker-only
+    # segments are still dropped, and progress reaches 1.0 (the fake
+    # prints no segment lines, so the only report is the final one).
+    setup_fake(tmp, "medium_pass")
+    fractions = []
+    segs = list(transcribe(str(four_s), "large-v3", device="cpu",
+                           progress_callback=fractions.append))
     assert segs == [Segment(1.0, 2.0, "keep")], segs
+    assert fractions == [1.0], fractions
 
     # Marker detection: whole-segment markers are not speech.
     from transcriber import _is_speech_text

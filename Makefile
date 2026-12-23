@@ -2,7 +2,7 @@ VENV     := .venv
 PY       := $(VENV)/bin/python
 PIP      := $(VENV)/bin/pip
 VIDEO    ?= video.mp4
-MODEL    ?= medium
+MODEL    ?= large-v3
 ARGS     ?=
 
 .PHONY: venv install whisper run serve check clean
