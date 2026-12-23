@@ -192,25 +192,50 @@ def _resolve_device(device: str,
     raise ValueError(f"unknown device: {device}")
 
 
-def _decode_to_wav(video_path: "str | BinaryIO", wav_path: pathlib.Path) -> float:
-    """Decode video audio to 16 kHz mono s16le WAV. Returns duration in seconds."""
+def _decode_to_wav(video_path: "str | BinaryIO", wav_path: pathlib.Path) -> tuple[float, float]:
+    """Decode video audio to 16 kHz mono s16le WAV.
+
+    Returns (duration_seconds, timeline_offset_seconds). The WAV's first
+    sample is the first decoded audio frame, but that frame is presented
+    at `audio_start` on the container timeline, which need not equal the
+    video's start: an audio track delayed by seconds (edit offset,
+    encoder priming) would otherwise put every cue that many seconds
+    before the sound it describes. `timeline_offset` is
+    `audio_start - video_start` (0.0 for audio-only input), so callers
+    must add it to whisper's WAV-relative timestamps to get video-
+    timeline times.
+    """
     import av
     samples = 0
+    timeline_offset = 0.0
     with av.open(video_path) as container:
         audio = container.streams.audio
         if not audio:
             raise ValueError("input has no audio stream")
         stream = audio[0]
+        video_start = None
+        if container.streams.video:
+            first_video = container.streams.video[0]
+            video_start = float(first_video.start_time * first_video.time_base) \
+                if first_video.start_time is not None else 0.0
+        audio_start = float(stream.start_time * stream.time_base) \
+            if stream.start_time is not None else None
+        if video_start is not None and audio_start is not None:
+            timeline_offset = audio_start - video_start
         resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
         with wave.open(str(wav_path), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(SAMPLE_RATE)
             for frame in itertools.chain(container.decode(stream), [None]):
+                if frame is not None and audio_start is None and video_start is not None \
+                        and getattr(frame, "pts", None) is not None:
+                    audio_start = float(frame.pts * frame.time_base)
+                    timeline_offset = audio_start - video_start
                 for resampled in resampler.resample(frame):
                     wf.writeframes(resampled.to_ndarray().tobytes())
                     samples += resampled.samples
-    return samples / SAMPLE_RATE
+    return samples / SAMPLE_RATE, timeline_offset
 
 
 def _whisper_error(returncode: int, output: list[str]) -> str:
@@ -449,7 +474,7 @@ def transcribe(video_path: "str | BinaryIO", model_size: str = "large-v3",
 
     with tempfile.TemporaryDirectory() as td:
         wav = pathlib.Path(td) / "audio.wav"
-        duration = _decode_to_wav(video_path, wav)
+        duration, timeline_offset = _decode_to_wav(video_path, wav)
         segments = _whisper_pass(td, cli, str(model), str(vad), wav,
                                  language or "auto", translate, device_id,
                                  duration, main_progress, "main")
@@ -467,7 +492,15 @@ def transcribe(video_path: "str | BinaryIO", model_size: str = "large-v3",
         text = " ".join(part.strip() for part in str(raw_text).splitlines()
                         if part.strip())
         if text:
-            yield Segment(frm / 1000, to / 1000, text)
+            # Whisper timestamps are relative to the decoded WAV, whose
+            # first sample is presented at timeline_offset on the video
+            # timeline; shift them so cues land on the sound, not on the
+            # audio track's own clock.
+            start = max(0.0, frm / 1000 + timeline_offset)
+            end = to / 1000 + timeline_offset
+            if end <= start:
+                end = start + 0.01
+            yield Segment(start, end, text)
 
 
 def format_timestamp(seconds: float) -> str:

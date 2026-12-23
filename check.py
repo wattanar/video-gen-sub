@@ -182,6 +182,34 @@ def write_video_only(path):
     c.close()
 
 
+def write_delayed_video(path):
+    """4 s MP4 whose audio track starts ~1.94 s after the video (first
+    audio frame pts set 2.0 s ahead; the AAC encoder's priming shifts
+    the stored start to 30976/16000 s)."""
+    c = av.open(str(path), "w")
+    v = c.add_stream("libx264", rate=10)
+    v.width = v.height = 64
+    v.pix_fmt = "yuv420p"
+    a = c.add_stream("aac", rate=16000)
+    a.layout = "mono"
+    for _ in range(40):
+        frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")
+        for p in v.encode(frame):
+            c.mux(p)
+    for p in v.encode():
+        c.mux(p)
+    for chunk in range(4):
+        frame = av.AudioFrame.from_ndarray(np.zeros((1, 16000), dtype=np.int16), layout="mono")
+        frame.sample_rate = 16000
+        frame.pts = 32000 + chunk * 16000
+        for p in a.encode(frame):
+            c.mux(p)
+    for p in a.encode():
+        c.mux(p)
+    c.close()
+    return path
+
+
 def setup_fake(tmp, mode):
     cli = tmp / "whisper-cli"
     cli.write_text(FAKE_CLI.replace("{python}", sys.executable))
@@ -334,6 +362,19 @@ with tempfile.TemporaryDirectory() as td:
     transcriber._decode_to_wav(str(src), decoded)
     with wave.open(str(decoded)) as r:
         assert r.getnframes() == 16121, r.getnframes()
+
+    # Audio delayed on the container timeline: decode must report the
+    # offset so cues shift onto the video timeline instead of the audio
+    # track's own clock, and transcribe must apply it (through the gate).
+    delayed = write_delayed_video(tmp / "delayed.mp4")
+    duration, offset = transcriber._decode_to_wav(str(delayed), tmp / "delayed.wav")
+    assert abs(duration - 4.096) < 0.01, duration
+    assert abs(offset - 1.936) < 0.01, offset
+    setup_fake(tmp, "ok")
+    assert list(transcribe(str(delayed), "base", device="cpu")) == [
+        Segment(1.55 + 1.936, 2.35 + 1.936, "hello"),
+        Segment(2.7 + 1.936, 3.35 + 1.936, "world"),
+    ]
 
     novid = tmp / "video_only.mp4"
     write_video_only(novid)

@@ -84,6 +84,14 @@ Invariants:
 - Segment text is normalized to a single line, so SRT cues stay intact.
 - Progress fractions are clamped to `[0, 1]`; no progress is emitted when
   the decoded duration is 0 (no division by zero).
+- **Yielded cue times are on the container/video timeline, not the audio
+  track's own clock.** `_decode_to_wav` returns `(duration, offset)` with
+  `offset = audio_start - video_start` (first audio frame presentation time
+  minus first video frame presentation time, `0.0` for audio-only input);
+  `transcribe` adds it to whisper's WAV-relative timestamps (clamping
+  `start` at 0, keeping `end > start`). Without it, an audio track
+  delayed by seconds in the container put every cue that many seconds
+  before the sound it describes.
 - **Every yielded cue is backed by actual speech.** For weak models the
   main pass yields only candidates. The gate re-decodes each candidate
   window (0.5 s padding, gaps ≤ 1.0 s merged) with the medium model in
@@ -226,6 +234,7 @@ name same content → not shown; no result → not shown).
 | 3 | Transcribe job | whisper-cli exit 0 + unusable JSON escaped as `KeyError`/`JSONDecodeError` — outside the `RuntimeError`/`OSError`/`ValueError` contract both callers catch (a bare `KeyError` crashed the UI and printed a traceback in the CLI) | Probe: `{"transcription": [{"text": "x"}]}` → `KeyError: 'offsets'`; truncated JSON → `JSONDecodeError` | `transcribe` validates the JSON shape and wraps schema errors in `RuntimeError` | `badfields`, `badjson` fake-CLI modes |
 | 4 | Transcribe job (stdout) | Parent locale ≠ UTF-8 → `UnicodeDecodeError` mid-run, killing a valid transcription (child killed by `finally`) | Reproduced in-process: after `setlocale(LC_CTYPE, "C")`, `Popen(text=True)` decodes the pipe as `ANSI_X3.4-1968`; on stock CPython 3.9–3.12 any `LC_ALL=C` deployment does this at startup | `Popen(..., encoding="utf-8", errors="replace")` | `utf8` fake-CLI mode under in-process `LC_CTYPE=C` (kept last: it flips the process' default text encoding) |
 | 5 | Device resolution | `vulkaninfo --summary` with no timeout could hang startup | `subprocess.run` without timeout on a user-supplied-by-the-driver external binary | 30 s timeout (injectable); `TimeoutExpired`/`OSError` → treated as no GPU | `check.py` device matrix (wedged fake past injected 0.5 s timeout) |
+| 7 | Decode (`_decode_to_wav`) | Cues shifted by the audio track's container offset: decode concatenated audio frames ignoring presentation timestamps, so whisper's WAV-relative times were emitted as video times. Reproduced on an MP4 whose audio starts at 1.936 s (speech at 2.24 s in the player): base/gate and medium cues both landed at 0.0–0.39 s | `_decode_to_wav` returns `(duration, audio_start - video_start)`; `transcribe` shifts every yielded cue by it (clamped at 0) | `delayed` test in `check.py` (PyAV-encoded MP4, audio pts 2.0 s ahead → offset 1.936, fake-CLI cues shifted through the gate) |
 | 6 | Transcribe job | Cues shown where no one speaks: the VAD passes ambient audio as speech and whisper hallucinates a phrase it then repeats — a single cue stretched over minutes of silence; the weak model also mis-decodes foreign speech as junk in its own language | Reproduced on the user's 2.5-h video: 111 of 132 cues were the same hallucinated phrase over BGM (all VAD-flagged "speech" windows are music — confirmed by a medium-model re-decode writing `(♪ BGM)`/`(music)`/`[silence]` markers instead); `--no-speech-thold`/`--vad-threshold` do not suppress it (whisper is confident) | `-vmsd 10` caps VAD speech chunks so one cue cannot stretch; weak models (tiny/base/small) yield only candidates — the gate re-decodes each candidate window (0.5 s pad, gaps ≤ 1.0 s merged) with the medium model, no-translate and no-VAD, where no-voice audio comes out as markers such as `'(music)'`/`'[silence]'` (a *translating* decode hallucinates fluent target-language sentences over music, and even no-translate hallucinates when fed short VAD chunks — the full-window decode is what produces the markers); for translating runs a second, translate decode supplies the text and a segment survives only where it overlaps detected speech; cues are remapped back to video time; marker-only segments are dropped on every path | `gate` / `gate_notranslate` / `gate_marker` / `medium_pass` fake-CLI modes + `_is_speech_text` asserts |
 
 Known non-issues (checked, valid behavior):
